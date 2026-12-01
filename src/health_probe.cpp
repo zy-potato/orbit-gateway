@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
+#include <csignal>
 #include <string_view>
 #include <utility>
 
@@ -34,6 +36,9 @@ class UniqueFd {
 }  // namespace
 
 int runHealthProbe(std::uint16_t port) noexcept {
+  // 探针分支在 installSignalHandlers 之前直接执行，单独屏蔽 SIGPIPE 防止对端半关闭触发默认杀进程
+  std::signal(SIGPIPE, SIG_IGN);
+
   UniqueFd fd{::socket(AF_INET, SOCK_STREAM, 0)};
   if (!fd.valid()) return 1;
 
@@ -46,26 +51,31 @@ int runHealthProbe(std::uint16_t port) noexcept {
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0) return 1;
+  while (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0) {
+    if (errno == EINTR) continue;
+    return 1;
+  }
 
   constexpr std::string_view req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
   std::size_t sent = 0;
   while (sent < req.size()) {
     const auto n = ::send(fd.get(), req.data() + sent, req.size() - sent, 0);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) return 1;
     sent += static_cast<std::size_t>(n);
   }
 
-  std::array<char, 256> buf{};
+  std::array<char, 512> buf{};
   std::size_t got = 0;
   while (got < buf.size()) {
     const auto n = ::recv(fd.get(), buf.data() + got, buf.size() - got, 0);
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) break;
     got += static_cast<std::size_t>(n);
   }
   const std::string_view resp{buf.data(), got};
   const bool statusOk = resp.starts_with("HTTP/1.1 200");
-  const bool bodyOk = resp.size() >= 2 && resp.substr(resp.size() - 2) == "ok";
+  const bool bodyOk = resp.ends_with("\r\n\r\nok");
   return statusOk && bodyOk ? 0 : 1;
 }
 

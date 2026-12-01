@@ -19,7 +19,9 @@ void installSignalHandlers() {
   struct sigaction sa {};
   sa.sa_handler = onTerminateSignal;
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_RESTART;  // 被打断的 epoll_wait/kevent 等系统调用自动重启，循环不因 EINTR 误退出
+  // SA_RESTART 让 Redis 工作/订阅线程中被信号打断的阻塞 read/write 自动重启；
+  // 注意 Linux signal(7) 规定 epoll_wait 遇信号恒返回 EINTR（不受 SA_RESTART 影响），由 uSockets 主循环自行重试
+  sa.sa_flags = SA_RESTART;
   sigaction(SIGTERM, &sa, nullptr);
   sigaction(SIGINT, &sa, nullptr);
   // 对端已关闭时 write 不再触发 SIGPIPE 杀进程，而是返回 EPIPE 交给 uSockets 处理

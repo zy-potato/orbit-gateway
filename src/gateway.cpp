@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -53,6 +54,8 @@ static_assert(std::atomic<bool>::is_always_lock_free, "signal flag must be lock-
 
 constexpr std::size_t kMaxPendingUpgrades = 1024;   // 同时在 Redis 校验中的握手上限，防慢 Redis 时握手堆积
 constexpr std::size_t kMaxInflightDefers = 10'000;  // 订阅线程 → 循环线程待执行事件上限
+constexpr std::size_t kMaxRecentRevocations = 4096; // 握手期踢线墓碑上限（60s TTL），消除 EXISTS→completeUpgrade 竞态窗口
+constexpr auto kRevocationTtl = 60s;                // 覆盖 30s 票据 TTL + Redis 往返余量
 constexpr unsigned kSlowConsumerBytes = 64 * 1024;  // §3.4：发送缓冲超过 64KB 判为慢消费者
 constexpr int kTickMs = 250;
 constexpr std::size_t kRevalidateBatch = 256;  // 每条 pipeline 的 EXISTS 数，避免单次往返报文过大
@@ -109,6 +112,10 @@ class Gateway::Impl {
 
  private:
   struct PendingUpgrade;
+  struct RevokedUser {
+    std::uint64_t seq = 0;
+    std::chrono::steady_clock::time_point expiresAt{};
+  };
   struct TimerCloser {
     void operator()(us_timer_t* t) const noexcept;
   };
@@ -124,6 +131,9 @@ class Gateway::Impl {
   void onClose(WebSocket* ws, int code);
   void fanout(const Event& ev);
   void kick(const Kick& k);
+  void pruneRevocations(std::chrono::steady_clock::time_point now);
+  [[nodiscard]] bool isUpgradeRevoked(const Identity& id, std::uint64_t startSeq,
+                                      std::chrono::steady_clock::time_point now) const;
   void revalidateSessions();
   void closeConn(const ConnPtr& conn, int code, std::string_view reason);
   void deferToLoop(uWS::MoveOnlyFunction<void()>&& fn);
@@ -133,10 +143,15 @@ class Gateway::Impl {
   std::unique_ptr<uWS::App> app_;
   ConnectionRegistry<WebSocket> registry_;
   std::unordered_set<std::shared_ptr<PendingUpgrade>> pending_;
+  // 仅在事件循环线程读写的短时踢线墓碑表（无锁）：堵住「Worker EXISTS 刚通过 → 用户退出/被封踢线先到 → completeUpgrade 后到」微秒级竞态
+  std::unordered_map<std::string, std::chrono::steady_clock::time_point, TransparentStringHash, std::equal_to<>>
+      revokedSessions_;
+  std::unordered_map<std::string, RevokedUser, TransparentStringHash, std::equal_to<>> revokedUsers_;
   std::unique_ptr<us_listen_socket_t, ListenSocketCloser> listenSocket_;
   std::unique_ptr<us_timer_t, TimerCloser> tickTimer_;
   std::chrono::steady_clock::time_point nextRevalidate_;
   std::uint64_t nextSeq_ = 1;
+  std::uint64_t upgradeSeq_ = 0;
   bool shuttingDown_ = false;
   bool revalidating_ = false;
 
@@ -160,6 +175,7 @@ struct Gateway::Impl::PendingUpgrade {
   us_socket_context_t* context = nullptr;
   std::string secKey;         // upgrade 回调返回后请求头内存即失效，必须先拷贝
   std::string secExtensions;
+  std::uint64_t startSeq = 0; // 升级发起时的本地单调序号：只拦截本次升级期间到达的用户级踢线，绝不误伤重登后的新连接
   bool aborted = false;
   bool done = false;
 };
@@ -174,6 +190,7 @@ Gateway::Impl::Impl(Config config)
       loop_(uWS::Loop::get()),  // 当前（主）线程的事件循环；其他线程只通过它的 defer 与之交互
       app_(std::make_unique<uWS::App>()),
       registry_(config_.maxPerUser) {
+  g_stopRequested.store(false, std::memory_order_relaxed);
   worker_ = std::make_unique<RedisWorker>(config_.redisUrl, /*threads=*/2, /*maxQueue=*/4096);
   subscriber_ = std::make_unique<EventSubscriber>(
       config_.redisUrl, config_.eventChannel(), config_.kickChannel(),
@@ -264,6 +281,7 @@ void Gateway::Impl::installRoutes() {
                 st->context = context;
                 st->secKey = std::string{req->getHeader("sec-websocket-key")};
                 st->secExtensions = std::string{req->getHeader("sec-websocket-extensions")};
+                st->startSeq = ++upgradeSeq_;
 
                 // 票据明文只活在这一帧栈上：立刻哈希成键名，跨线程只带走哈希
                 std::string key{kTicketKeyPrefix};
@@ -298,6 +316,10 @@ void Gateway::Impl::installRoutes() {
                 const ConnPtr conn = ws->getUserData()->conn;
                 if (protocol::classifyUpstream(message, opCode == uWS::OpCode::TEXT) == protocol::Upstream::Ping) {
                   ws->send(protocol::kPongFrame, uWS::OpCode::TEXT);
+                  if (ws->getBufferedAmount() > kSlowConsumerBytes) {
+                    registry_.remove(conn.get());
+                    closeConn(conn, protocol::kCloseSlowConsumer, "slow consumer");
+                  }
                   return;
                 }
                 registry_.remove(conn.get());
@@ -326,7 +348,8 @@ void Gateway::Impl::completeUpgrade(const std::shared_ptr<PendingUpgrade>& st, T
     res->cork([res] { reject(res, "503 Service Unavailable", "unavailable"); });
     return;
   }
-  if (outcome != TicketOutcome::Ok) {
+  if (outcome != TicketOutcome::Ok ||
+      isUpgradeRevoked(identity, st->startSeq, std::chrono::steady_clock::now())) {
     res->cork([res] { reject(res, "401 Unauthorized", "unauthorized"); });
     return;
   }
@@ -384,6 +407,16 @@ void Gateway::Impl::fanout(const Event& ev) {
 }
 
 void Gateway::Impl::kick(const Kick& k) {
+  const auto now = std::chrono::steady_clock::now();
+  if (revokedSessions_.size() + revokedUsers_.size() >= kMaxRecentRevocations) {
+    pruneRevocations(now);
+  }
+  if (k.sessionHash && revokedSessions_.size() < kMaxRecentRevocations) {
+    revokedSessions_[*k.sessionHash] = now + kRevocationTtl;
+  }
+  if (k.userId && revokedUsers_.size() < kMaxRecentRevocations) {
+    revokedUsers_[*k.userId] = RevokedUser{.seq = upgradeSeq_, .expiresAt = now + kRevocationTtl};
+  }
   // s 精确到单个会话（退出登录 / 改密时保留当前端）；只有 u 时踢该用户全部连接（注销 / 封禁）
   auto victims = k.sessionHash ? registry_.takeSession(*k.sessionHash)
                                : (k.userId ? registry_.takeUser(*k.userId) : ConnectionRegistry<WebSocket>::ConnList{});
@@ -391,6 +424,24 @@ void Gateway::Impl::kick(const Kick& k) {
     ++kicksTotal_;
     closeConn(conn, protocol::kCloseSessionInvalid, "session revoked");
   }
+}
+
+void Gateway::Impl::pruneRevocations(std::chrono::steady_clock::time_point now) {
+  std::erase_if(revokedSessions_, [now](const auto& kv) { return kv.second <= now; });
+  std::erase_if(revokedUsers_, [now](const auto& kv) { return kv.second.expiresAt <= now; });
+}
+
+bool Gateway::Impl::isUpgradeRevoked(const Identity& id, std::uint64_t startSeq,
+                                     std::chrono::steady_clock::time_point now) const {
+  if (const auto it = revokedSessions_.find(std::string_view{id.sessionHash});
+      it != revokedSessions_.end() && it->second > now) {
+    return true;
+  }
+  if (const auto it = revokedUsers_.find(std::string_view{id.userId});
+      it != revokedUsers_.end() && it->second.expiresAt > now && it->second.seq >= startSeq) {
+    return true;
+  }
+  return false;
 }
 
 void Gateway::Impl::revalidateSessions() {
@@ -450,6 +501,9 @@ void Gateway::Impl::onTick() {
     return;
   }
   const auto now = std::chrono::steady_clock::now();
+  if (!revokedSessions_.empty() || !revokedUsers_.empty()) {
+    pruneRevocations(now);
+  }
   if (now >= nextRevalidate_) {
     nextRevalidate_ = now + config_.revalidateEvery;
     revalidateSessions();
