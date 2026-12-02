@@ -5,7 +5,7 @@
 #   runtime ：debian:bookworm-slim + 非 root 用户，只含一个二进制（默认目标；服务器只拉镜像不编译）
 # 国内网络慢时可传 --build-arg APT_MIRROR=http://mirrors.aliyun.com（基础镜像尚无 ca-certificates，镜像源用 http，apt 自带签名校验）
 
-FROM debian:bookworm AS build-base
+FROM debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 AS build-base
 ARG APT_MIRROR=
 # BuildKit 缓存挂载 apt 下载目录 + 外层重试循环：弱网下每次重试都在已下载的 .deb 基础上续传
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -50,7 +50,7 @@ USER 10001:10001
 EXPOSE 8788
 ENTRYPOINT ["/build-asan/gs-realtime"]
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin gsrt
 COPY --from=build /build/gs-realtime /usr/local/bin/gs-realtime
 USER 10001:10001
