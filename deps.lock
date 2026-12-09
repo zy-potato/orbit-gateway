@@ -1,5 +1,10 @@
 # 网关第三方依赖锁文件（唯一事实来源）：<名称> <文件名> <SHA256> <URL>
 # CMake 按此声明 FetchContent（URL_HASH 校验）；Dockerfile 用 curl 重试预下载到 GS_DEPS_DIR，弱网下构建可续传。
+# 格式约束：每行 4 个字段以单个空格分隔；名称只能是小写字母与下划线（CMake 与 Dockerfile 都用正则 ^[a-z_]+ 识别数据行），
+# 名称同时作为 FetchContent 的依赖名（CMake 里 <名称>_SOURCE_DIR 即解压目录）。以 # 开头的行是注释，不会被解析。
+# 升级依赖：改 URL 与文件名 → 下载后 sha256sum 得到新哈希填入 → 重新构建镜像。
+# uwebsockets：HTTP/WebSocket 服务器（header-only）；usockets：uWS 依赖的 C 事件循环库（固定到 uWS v20.81.0 记录的子模块提交）；
+# hiredis：Redis C 客户端；redis_plus_plus：基于 hiredis 的 C++ 客户端（连接池 / pipeline / Pub/Sub）；nlohmann_json：JSON 解析。
 uwebsockets uWebSockets-v20.81.0.tar.gz 1f33f5d633a912e8c819925ca949d78723c65c66bd82a1214a273bc721a2d7ba https://github.com/uNetworking/uWebSockets/archive/refs/tags/v20.81.0.tar.gz
 usockets uSockets-86097c49.tar.gz 0d341b94157720d9081d47348a8cba87ae350b6607c2f7d2ccf102353cbda553 https://github.com/uNetworking/uSockets/archive/86097c490263ab662d62e8e7b541390bdec7d149.tar.gz
 hiredis hiredis-v1.2.0.tar.gz 82ad632d31ee05da13b537c124f819eb88e18851d9cb0c30ae0552084811588c https://github.com/redis/hiredis/archive/refs/tags/v1.2.0.tar.gz

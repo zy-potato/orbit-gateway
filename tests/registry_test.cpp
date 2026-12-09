@@ -1,4 +1,8 @@
 // 连接表增删、单用户上限挤出、踢线与 weak_ptr 快照单测（契约 §3.2、§3.6）
+//
+// 【文件导读】registry.hpp 是模板，这里用 FakeSocket 实例化，不需要 uWS 与网络即可覆盖：
+// 幂等删除与空用户清理、超限挤出最旧、forUser 快照不受后续修改影响、按用户 / 会话踢线、weak_ptr 不延寿、drain 清空。
+// 运行：ctest --test-dir build -R registry_test
 #include <memory>
 #include <string>
 
@@ -6,12 +10,14 @@
 #include "registry.hpp"
 
 namespace {
+// 假 socket：只需要一个可取地址的对象，连接表从不解引用它
 struct FakeSocket {
   int id = 0;
 };
 using Registry = gs::ConnectionRegistry<FakeSocket>;
 using Conn = Registry::Conn;
 
+// 全局递增序号，模拟网关的 nextSeq_：越晚创建的连接 seq 越大
 std::uint64_t g_seq = 0;
 std::shared_ptr<Conn> make(FakeSocket* s, std::string user, std::string session) {
   auto c = std::make_shared<Conn>();
@@ -23,6 +29,7 @@ std::shared_ptr<Conn> make(FakeSocket* s, std::string user, std::string session)
 }
 }  // namespace
 
+// 增删基础：第二次删除返回 false 且无副作用；用户最后一条连接删掉后该用户从表中消失
 TEST_CASE("add / remove is idempotent and cleans empty users") {
   Registry r{5};
   FakeSocket s1{1}, s2{2};
@@ -38,6 +45,7 @@ TEST_CASE("add / remove is idempotent and cleans empty users") {
   CHECK(r.forUser("u2").size() == 1);
 }
 
+// 上限为 2 时加入第 3 条：返回被挤出的最旧连接 c1，且它已不在表中（之后 close 回调再删是空操作）
 TEST_CASE("per-user cap evicts the oldest connection") {
   Registry r{2};
   FakeSocket s[3]{{1}, {2}, {3}};
@@ -54,6 +62,7 @@ TEST_CASE("per-user cap evicts the oldest connection") {
   CHECK(!r.remove(c1.get()));  // 已被摘表，close 回调再删是空操作
 }
 
+// forUser 返回的是拷贝：之后修改连接表不影响快照（对应 fanout 中途 4008 摘表的场景）
 TEST_CASE("forUser returns a snapshot that survives mutation") {
   Registry r{5};
   FakeSocket s1{1}, s2{2};
@@ -66,6 +75,7 @@ TEST_CASE("forUser returns a snapshot that survives mutation") {
   CHECK(snap.size() == 2);  // 扇出循环中途摘表不影响快照迭代
 }
 
+// 按会话踢：同一会话的两个标签页一起被摘，且用户被摘空后键被删除；按用户踢：摘出全部；不存在的用户返回空
 TEST_CASE("kick by user and by session") {
   Registry r{5};
   FakeSocket s[4]{{1}, {2}, {3}, {4}};
@@ -83,6 +93,7 @@ TEST_CASE("kick by user and by session") {
   CHECK(r.takeUser("missing").empty());
 }
 
+// weak_ptr 快照不持有所有权：表与外部强引用都释放后，快照里的 weak_ptr 立即 expired
 TEST_CASE("weak snapshot does not extend lifetime") {
   Registry r{5};
   FakeSocket s1{1};
@@ -95,6 +106,7 @@ TEST_CASE("weak snapshot does not extend lifetime") {
   CHECK(weak[0].expired());  // 连接关闭后复验任务 lock() 失败，安全跳过
 }
 
+// drain 一次性摘出全部连接，计数归零
 TEST_CASE("drain empties the table") {
   Registry r{5};
   FakeSocket s1{1}, s2{2};
