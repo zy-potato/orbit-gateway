@@ -89,3 +89,7 @@ epoll 循环、`accept` 与 WebSocket 帧编解码由 uWebSockets/uSockets 提�
 
 - 万级空闲连接压测（RSS、每连接内存、广播 P99）
 - 与 reelforge 共用的 SHA-256 等工具抽成公共库
+
+## License
+
+[MIT](LICENSE)
